@@ -33,6 +33,7 @@ from sqlalchemy import text, create_engine
 import streamlit.components.v1 as components
 
 import point_report as pr
+import point_dashboard as pd_dash
 
 try:
     import shapefile  # مكتبة pyshp - قراءة شيب فايل بدون الحاجة لـ GDAL
@@ -849,8 +850,8 @@ st.divider()
 # =========================================================
 # باقي الوظائف تحت بالتبويبات (عرض / إضافة يدوي / تعديل / حذف)
 # =========================================================
-tab_view, tab_sql, tab_import, tab_add, tab_edit, tab_delete, tab_report = st.tabs(
-    ["📋 البيانات", "🧮 استعلام SQL", "📤 استيراد", "➕ إضافة", "✏️ تعديل", "🗑️ حذف", "📄 تقرير النقطة"]
+tab_view, tab_dash, tab_sql, tab_import, tab_add, tab_edit, tab_delete, tab_report = st.tabs(
+    ["📋 البيانات", "📊 لوحة الإحصائيات", "🧮 استعلام SQL", "📤 استيراد", "➕ إضافة", "✏️ تعديل", "🗑️ حذف", "📄 تقرير النقطة"]
 )
 
 # ---------------- تبويب العرض ----------------
@@ -871,6 +872,109 @@ with tab_view:
         )
     except Exception as e:
         st.error(f"خطأ في جلب البيانات: {e}")
+
+
+# ---------------- تبويب لوحة الإحصائيات ----------------
+@st.cache_data(ttl=60, show_spinner=False)
+def load_all_for_dashboard():
+    """كل نقاط الجدول (الأعمدة الوصفية فقط، بدون الجيومتري) لحساب الإحصائيات."""
+    cols = ", ".join(f'"{c}"' for c in [PK_COLUMN] + FORM_COLUMNS)
+    return _fetch_df(f"SELECT {cols} FROM {TABLE_NAME}")
+
+
+with tab_dash:
+    st.subheader("📊 لوحة الإحصائيات")
+    st.caption("إحصائيات على كامل نقاط الجدول: عدد النقاط حسب أي عمود (مثل مصدر الشكوى)، جداول متقاطعة، وتقرير جاهز للتحميل.")
+    if st.button("🔄 تحديث البيانات", key="dash_refresh"):
+        load_all_for_dashboard.clear()
+    try:
+        dash_raw = pd_dash.clean_df(load_all_for_dashboard())
+    except Exception as e:
+        dash_raw = pd.DataFrame()
+        st.error(f"❌ خطأ بجلب البيانات: {e}")
+
+    if dash_raw.empty:
+        st.info("ما فيه بيانات للعرض.")
+    else:
+        # ---- فلاتر اختيارية ----
+        filter_cols = [c for c in ("baladia", "hay_n", "التصنيف", "التصنيف_الاساسي", "مصدر_الشكوى", "درجة_الخطورة")
+                       if c in dash_raw.columns]
+        dash_df = dash_raw
+        notes = []
+        with st.expander("🎛️ فلاتر (اختياري)", expanded=False):
+            fcols = st.columns(3)
+            for i, fc in enumerate(filter_cols):
+                vals = sorted(dash_raw[fc].dropna().astype(str).unique().tolist())
+                with fcols[i % 3]:
+                    chosen = st.multiselect(fc, vals, key=f"dash_f_{fc}")
+                if chosen:
+                    dash_df = dash_df[dash_df[fc].astype(str).isin(chosen)]
+                    notes.append(f"{fc}: {', '.join(chosen)}")
+
+        k = pd_dash.kpis(dash_df)
+        m1, m2, m3, m4 = st.columns(4)
+        m1.metric("📌 عدد النقاط", f"{k['total']:,}")
+        m2.metric("✅ بإجراء متخذ", f"{k.get('with_action', 0):,}")
+        m3.metric("⏳ بدون إجراء", f"{k.get('no_action', 0):,}")
+        m4.metric("💡 بدون حلول مقترحة", f"{k.get('no_solution', 0):,}")
+
+        if dash_df.empty:
+            st.warning("ما فيه نقاط تطابق الفلاتر.")
+        else:
+            # ---- 1) التوزيع حسب عمود (الافتراضي: مصدر الشكوى) ----
+            st.markdown("### 1️⃣ عدد النقاط حسب...")
+            group_options = FORM_COLUMNS
+            default_idx = group_options.index("مصدر_الشكوى") if "مصدر_الشكوى" in group_options else 0
+            g1, g2 = st.columns([3, 1])
+            with g1:
+                group_col = st.selectbox("اختر العمود", group_options, index=default_idx, key="dash_group_col")
+            with g2:
+                top_n = st.number_input("أعلى N (الباقي «أخرى»)", 3, 100, 15, 1, key="dash_topn")
+            res = pd_dash.count_by(dash_df, group_col, top_n=int(top_n))
+            t_col, c_col = st.columns([2, 3])
+            with t_col:
+                st.dataframe(res, use_container_width=True, hide_index=True)
+            with c_col:
+                st.bar_chart(res.set_index(group_col)["العدد"], horizontal=True)
+
+            # ---- 2) جدول متقاطع ----
+            st.markdown("### 2️⃣ جدول متقاطع (عمودين)")
+            x1, x2 = st.columns(2)
+            with x1:
+                row_c = st.selectbox("الصفوف", FORM_COLUMNS, index=group_options.index(group_col), key="dash_row_c")
+            with x2:
+                col_opts = [c for c in FORM_COLUMNS if c != row_c]
+                pref = "درجة_الخطورة" if "درجة_الخطورة" in col_opts else col_opts[0]
+                col_c = st.selectbox("الأعمدة", col_opts, index=col_opts.index(pref), key="dash_col_c")
+            ct = pd_dash.cross_tab(dash_df, row_c, col_c)
+            st.dataframe(ct, use_container_width=True, hide_index=True)
+
+            # ---- 3) التقرير ----
+            st.markdown("### 3️⃣ إنشاء التقرير")
+            report_title = st.text_input("عنوان التقرير", value="تقرير إحصائيات نقاط التجمعات", key="dash_title")
+            report_cols = st.multiselect(
+                "الأقسام اللي تظهر بالتقرير (توزيع النقاط حسب...)", FORM_COLUMNS,
+                default=[c for c in ("مصدر_الشكوى", "التصنيف", "درجة_الخطورة", "baladia") if c in FORM_COLUMNS],
+                key="dash_report_cols",
+            )
+            filters_note = ("الفلاتر المطبقة: " + " | ".join(notes)) if notes else ""
+            r1, r2, _ = st.columns([1.3, 1.3, 2])
+            with r1:
+                st.download_button(
+                    "📄 تحميل التقرير (HTML / PDF)",
+                    pd_dash.build_html_report(dash_df, report_cols, report_title, filters_note),
+                    file_name="dashboard_report.html", mime="text/html",
+                    type="primary", use_container_width=True, key="dash_dl_html",
+                )
+            with r2:
+                st.download_button(
+                    "📥 تحميل Excel",
+                    pd_dash.build_excel(dash_df, report_cols, report_title),
+                    file_name="dashboard_stats.xlsx",
+                    mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                    use_container_width=True, key="dash_dl_xlsx",
+                )
+            st.caption("💡 لحفظ التقرير PDF: افتح ملف HTML بالمتصفح ثم Ctrl+P ← «حفظ كـ PDF».")
 
 # ---------------- تبويب استعلام SQL ----------------
 with tab_sql:
